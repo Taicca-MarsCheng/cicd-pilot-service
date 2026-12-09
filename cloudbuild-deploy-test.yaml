@@ -1,0 +1,88 @@
+# Stage 1 of the two-stage pipeline (Phase 4): merge to main -> build, push,
+# and deploy to the test environment (taicca-bot-test). PR-time scanning
+# (gitleaks) is already covered by cloudbuild-pr-check.yaml before a commit
+# reaches main -- this stage does not repeat it, matching the pattern
+# TAICCA-BOT's own cloudbuild-deploy.yaml already established.
+#
+# Runs as cicd-deploy-test@taicca-cicd.iam.gserviceaccount.com: can build,
+# push to taicca-cicd's platform-images, and deploy only to taicca-bot-test.
+# It cannot touch taicca-geminiapi at all.
+steps:
+  - id: docker-build
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - --file
+      - app/Dockerfile
+      - --tag
+      - ${_IMAGE_URI}
+      - app
+
+  - id: push-artifact-registry
+    name: gcr.io/cloud-builders/docker
+    args:
+      - push
+      - ${_IMAGE_URI}
+
+  - id: deploy-candidate
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - /workspace/scripts/deploy/deploy_candidate.sh
+      - ${_TEST_PROJECT}
+      - ${_REGION}
+      - ${_IMAGE_URI}
+      - ${_TEST_RUNTIME_SA}
+      - ${_SERVICE_NAME}
+      - 'false'
+
+  - id: health-check
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        service_json="$$(gcloud run services describe '${_SERVICE_NAME}' \
+          --project='${_TEST_PROJECT}' \
+          --region='${_REGION}' \
+          --format=json)"
+        candidate_url="$$(printf '%s' "$${service_json}" | \
+          grep -A1 '"tag": "candidate"' | grep -o 'https://[^"]*' | head -n1)"
+        if [ -z "$${candidate_url}" ]; then
+          echo 'candidate tag URL was not reported by Cloud Run' >&2
+          exit 1
+        fi
+        id_token="$$(gcloud auth print-identity-token --audiences="$${candidate_url}")"
+        curl --fail --silent --show-error \
+          --retry 8 --retry-all-errors --retry-delay 5 \
+          --header "Authorization: Bearer $${id_token}" \
+          "$${candidate_url}/health"
+
+  - id: promote-traffic
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - services
+      - update-traffic
+      - ${_SERVICE_NAME}
+      - --project=${_TEST_PROJECT}
+      - --region=${_REGION}
+      - --to-latest
+      - --quiet
+
+substitutions:
+  _SERVICE_NAME: cicd-pilot-service
+  _REGION: asia-east1
+  _TEST_PROJECT: taicca-bot-test
+  _TEST_RUNTIME_SA: sa-cicd-pilot-service-test@taicca-bot-test.iam.gserviceaccount.com
+  _AR_PROJECT: taicca-cicd
+  _AR_LOCATION: asia-east1
+  _AR_REPOSITORY: platform-images
+  _IMAGE_URI: ${_AR_LOCATION}-docker.pkg.dev/${_AR_PROJECT}/${_AR_REPOSITORY}/${_SERVICE_NAME}:${SHORT_SHA}
+
+options:
+  dynamicSubstitutions: true
+  logging: CLOUD_LOGGING_ONLY
+
+timeout: 1200s

@@ -1,0 +1,71 @@
+# Stage 2 of the two-stage pipeline (Phase 4): a git tag push promotes the
+# exact image already built and tested in stage 1 to production
+# (taicca-geminiapi) -- no rebuild, no re-push. The tag is expected to be
+# created on a commit that already went through cloudbuild-deploy-test.yaml,
+# so the same ${SHORT_SHA} resolves to the same image in taicca-cicd's
+# platform-images that stage 1 already pushed and health-checked.
+#
+# Runs as cicd-deploy-prod@taicca-cicd.iam.gserviceaccount.com: can deploy to
+# taicca-geminiapi only, and has no build/push rights at all (read-only on
+# platform-images).
+steps:
+  - id: deploy-candidate
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - /workspace/scripts/deploy/deploy_candidate.sh
+      - ${_PROD_PROJECT}
+      - ${_REGION}
+      - ${_IMAGE_URI}
+      - ${_PROD_RUNTIME_SA}
+      - ${_SERVICE_NAME}
+      - 'true'
+
+  - id: health-check
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -ceu
+      - |
+        service_json="$$(gcloud run services describe '${_SERVICE_NAME}' \
+          --project='${_PROD_PROJECT}' \
+          --region='${_REGION}' \
+          --format=json)"
+        candidate_url="$$(printf '%s' "$${service_json}" | \
+          grep -A1 '"tag": "candidate"' | grep -o 'https://[^"]*' | head -n1)"
+        if [ -z "$${candidate_url}" ]; then
+          echo 'candidate tag URL was not reported by Cloud Run' >&2
+          exit 1
+        fi
+        curl --fail --silent --show-error \
+          --retry 8 --retry-all-errors --retry-delay 5 \
+          "$${candidate_url}/health"
+
+  - id: promote-traffic
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - services
+      - update-traffic
+      - ${_SERVICE_NAME}
+      - --project=${_PROD_PROJECT}
+      - --region=${_REGION}
+      - --to-latest
+      - --quiet
+
+substitutions:
+  _SERVICE_NAME: cicd-pilot-service
+  _REGION: asia-east1
+  _PROD_PROJECT: taicca-geminiapi
+  _PROD_RUNTIME_SA: sa-cicd-pilot-service@taicca-geminiapi.iam.gserviceaccount.com
+  _AR_PROJECT: taicca-cicd
+  _AR_LOCATION: asia-east1
+  _AR_REPOSITORY: platform-images
+  _IMAGE_URI: ${_AR_LOCATION}-docker.pkg.dev/${_AR_PROJECT}/${_AR_REPOSITORY}/${_SERVICE_NAME}:${SHORT_SHA}
+
+options:
+  dynamicSubstitutions: true
+  logging: CLOUD_LOGGING_ONLY
+
+timeout: 600s
