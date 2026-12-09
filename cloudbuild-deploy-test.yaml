@@ -52,6 +52,19 @@ steps:
           echo 'candidate tag URL was not reported by Cloud Run' >&2
           exit 1
         fi
+        # The ID token's audience must be the service's stable base URL, not
+        # the tagged candidate URL -- confirmed by a real 401 when using the
+        # candidate URL as the audience. The request itself still goes to
+        # candidate_url so it exercises the untrafficked revision.
+        # grep, not python3 -- current cloud-sdk images no longer bundle
+        # python3 (the same landmine already found and fixed in TAICCA-BOT's
+        # own health-check step).
+        service_url="$$(printf '%s' "$${service_json}" | \
+          grep -o '"url": *"https://[^"]*"' | head -n1 | grep -o 'https://[^"]*')"
+        if [ -z "$${service_url}" ]; then
+          echo 'base service URL was not reported by Cloud Run' >&2
+          exit 1
+        fi
         # Self-impersonation: a Cloud Build step's ambient credentials
         # cannot mint an audience-scoped ID token directly ("No identity
         # token can be obtained from the current credentials"), but the
@@ -61,7 +74,7 @@ steps:
         # project, so this token is enough to call the private candidate URL.
         id_token="$$(gcloud auth print-identity-token \
           --impersonate-service-account='cicd-deploy-test@taicca-cicd.iam.gserviceaccount.com' \
-          --audiences="$${candidate_url}")"
+          --audiences="$${service_url}")"
         curl --fail --silent --show-error \
           --retry 8 --retry-all-errors --retry-delay 5 \
           --header "Authorization: Bearer $${id_token}" \
