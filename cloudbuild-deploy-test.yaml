@@ -52,7 +52,16 @@ steps:
           echo 'candidate tag URL was not reported by Cloud Run' >&2
           exit 1
         fi
-        id_token="$$(gcloud auth print-identity-token --audiences="$${candidate_url}")"
+        # Self-impersonation: a Cloud Build step's ambient credentials
+        # cannot mint an audience-scoped ID token directly ("No identity
+        # token can be obtained from the current credentials"), but the
+        # build's own service account CAN generate one for itself via the
+        # IAM Credentials API, given roles/iam.serviceAccountTokenCreator
+        # on itself. It's already granted roles/run.invoker on the test
+        # project, so this token is enough to call the private candidate URL.
+        id_token="$$(gcloud auth print-identity-token \
+          --impersonate-service-account='cicd-deploy-test@taicca-cicd.iam.gserviceaccount.com' \
+          --audiences="$${candidate_url}")"
         curl --fail --silent --show-error \
           --retry 8 --retry-all-errors --retry-delay 5 \
           --header "Authorization: Bearer $${id_token}" \
